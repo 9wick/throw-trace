@@ -1,3 +1,4 @@
+# Keep this filename because npm and crates.io trust release-plz.yml.
 name: Publish
 
 on:

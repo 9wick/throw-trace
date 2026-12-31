@@ -18,8 +18,9 @@
 
 ## 初回移行時の設定
 
+npm と crates.io の Trusted Publisher 設定はそのまま使えます。両レジストリに登録済みのファイル名 `release-plz.yml` を維持し、GitHub Actions では **Publish** と表示します。
+
 この変更を `main` にマージする前に以下を設定します。
 
 - 直近の正式版タグ `v0.2.0` のコミットから `release` ブランチを作成します。既定ブランチは `main` のままにします。
-- [npm](https://docs.npmjs.com/trusted-publishers/) の `throw-trace` と [crates.io](https://crates.io/docs/trusted-publishing) の `throw-trace-core`、`throw-trace-ts`、`throw-trace` で Trusted Publisher を設定します。いずれも GitHub Actions、所有者 `9wick`、リポジトリ `throw-trace`、ワークフロー名 `publish.yml`、Environment は空欄です。旧設定の `release-plz.yml` は削除します。
 - GitHub で **Allow GitHub Actions to create and approve pull requests** と **Allow merge commits** を有効にします。`release` は PR 必須にし、初回のチェック実行後に **Release version and notes** を必須チェックに追加します。
