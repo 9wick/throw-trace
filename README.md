@@ -35,6 +35,12 @@ throw-trace check src/
 throw-trace check src/service.ts
 ```
 
+### 解析キャッシュ
+
+`check` と `fix` は、実行ディレクトリを基準にした相対パスで `.throw-trace/cache.json` に解析結果を保存します。
+別の worktree で再利用するには、両方のプロジェクトルートから実行し、同じ位置にキャッシュをコピーします。
+実行ディレクトリ外のファイルも解析できますが、外部パスを含む結果は保存しません。
+
 ### オプション
 
 ```bash

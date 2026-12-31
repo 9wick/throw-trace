@@ -2,6 +2,7 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use serde_json::Value;
 use std::fs;
+use std::path::Path;
 
 #[test]
 fn check_creates_persistent_cache_file() {
@@ -233,4 +234,60 @@ function raises() {
             "dependency fingerprint must not change when an unrelated file changes"
         );
     }
+}
+
+#[test]
+fn moved_workspace_reuses_cache_without_rewriting_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let original = temp.path().join("original");
+    let moved = temp.path().join("moved");
+    fs::create_dir_all(original.join("src")).unwrap();
+    let source = "function inner() { throw new Error('x'); }\nfunction outer() { inner(); }";
+    fs::write(original.join("src/sample.ts"), source).unwrap();
+
+    let check = |root: &Path| {
+        Command::cargo_bin("throw-trace")
+            .unwrap()
+            .current_dir(root)
+            .arg("check")
+            .arg(root.join("src/sample.ts"))
+            .assert()
+            .code(1)
+            .stdout(predicate::str::contains("missing @throws"));
+    };
+    check(&original);
+    let cache_path = ".throw-trace/cache.json";
+    let raw = fs::read_to_string(original.join(cache_path)).unwrap();
+    assert!(!raw.contains("original"));
+    let cache: Value = serde_json::from_str(&raw).unwrap();
+    assert!(cache["files"][Path::new("src").join("sample.ts").to_str().unwrap()].is_object());
+    assert!(!cache["diagnostics"].as_object().unwrap().is_empty());
+
+    // 再計算で同じ JSON が書き直された場合も検出する。
+    let marked = format!("{raw}\n\n");
+    fs::write(original.join(cache_path), &marked).unwrap();
+    fs::rename(&original, &moved).unwrap();
+    check(&moved);
+    assert_eq!(fs::read_to_string(moved.join(cache_path)).unwrap(), marked);
+}
+
+#[test]
+fn external_source_is_checked_without_storing_its_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("local.ts"), "export const local = 1;").unwrap();
+    let external = temp.path().join("external.ts");
+    fs::write(&external, "function outside() { throw new Error(); }").unwrap();
+    Command::cargo_bin("throw-trace")
+        .unwrap()
+        .current_dir(&root)
+        .args(["check", "local.ts"])
+        .arg(external)
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("outside"));
+    let raw = fs::read_to_string(root.join(".throw-trace/cache.json")).unwrap();
+    assert!(raw.contains("local.ts"));
+    assert!(!raw.contains("external.ts"));
 }
