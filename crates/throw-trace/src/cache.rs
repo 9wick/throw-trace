@@ -11,7 +11,7 @@ use throw_trace_core::{
 
 // Skeleton APIs are wired into Analyzer in later persistent-cache tasks.
 #[allow(dead_code)]
-pub const CACHE_SCHEMA_VERSION: u32 = 3;
+pub const CACHE_SCHEMA_VERSION: u32 = 4;
 
 // Skeleton APIs are wired into Analyzer in later persistent-cache tasks.
 #[allow(dead_code)]
@@ -179,13 +179,16 @@ impl CacheStore {
         Self { path, workspace_root, data, dirty, workspace_resolution_fingerprint_cache: None }
     }
 
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
     pub fn lookup_extraction(
         &self,
         file_path: &Path,
         content_hash: &str,
     ) -> Option<CachedExtraction> {
-        let key = canonical_or_self(file_path);
-        let entry = self.data.files.get(&key)?;
+        let entry = self.data.files.get(file_path)?;
         if entry.content_hash == content_hash {
             Some(entry.extraction.clone())
         } else {
@@ -199,8 +202,10 @@ impl CacheStore {
         content_hash: String,
         extraction: CachedExtraction,
     ) {
-        let key = canonical_or_self(file_path);
-        self.data.files.insert(key, CachedFile { content_hash, extraction });
+        if file_path.is_absolute() {
+            return;
+        }
+        self.data.files.insert(file_path.to_path_buf(), CachedFile { content_hash, extraction });
         self.dirty = true;
     }
 
@@ -233,7 +238,7 @@ impl CacheStore {
             return None;
         }
         for dep in &entry.type_check_dependencies {
-            let source = fs::read_to_string(&dep.file).ok()?;
+            let source = fs::read_to_string(self.workspace_root.join(&dep.file)).ok()?;
             if Self::content_hash(&source) != dep.file_hash {
                 return None;
             }
@@ -248,6 +253,17 @@ impl CacheStore {
         type_check_dependencies: Vec<TypeCheckDependency>,
         diagnostic: Option<Diagnostic>,
     ) {
+        if function_id.file_path.is_absolute()
+            || type_check_dependencies.iter().any(|dep| dep.file.is_absolute())
+            || diagnostic.as_ref().is_some_and(|diag| {
+                diag.missing_throws.iter().any(|missing| {
+                    missing.origin_function.file_path.is_absolute()
+                        || missing.path.iter().any(|hop| hop.file_path.is_absolute())
+                })
+            })
+        {
+            return;
+        }
         let key = function_cache_key(function_id);
         self.data.diagnostics.insert(
             key,
@@ -264,7 +280,7 @@ impl CacheStore {
         declared_type: &str,
     ) -> String {
         let mut parts = BTreeMap::new();
-        parts.insert("file", canonical_or_self(file_path).display().to_string());
+        parts.insert("file", file_path.display().to_string());
         parts.insert("file_hash", file_hash.to_string());
         parts.insert("scope", scope_fingerprint.to_string());
         parts.insert("thrown", thrown_type.to_string());
@@ -281,7 +297,7 @@ impl CacheStore {
         declared_type: &str,
     ) -> Option<bool> {
         let key = Self::type_check_key(
-            file_path,
+            workspace_path(&self.workspace_root, file_path),
             file_hash,
             scope_fingerprint,
             thrown_type,
@@ -299,13 +315,12 @@ impl CacheStore {
         declared_type: &str,
         result: bool,
     ) {
-        let key = Self::type_check_key(
-            file_path,
-            file_hash,
-            scope_fingerprint,
-            thrown_type,
-            declared_type,
-        );
+        let path = workspace_path(&self.workspace_root, file_path);
+        if path.is_absolute() {
+            return;
+        }
+        let key =
+            Self::type_check_key(path, file_hash, scope_fingerprint, thrown_type, declared_type);
         self.data.type_checks.insert(key, result);
         self.dirty = true;
     }
@@ -317,7 +332,7 @@ impl CacheStore {
         callee_text: &str,
     ) -> String {
         let mut parts = BTreeMap::new();
-        parts.insert("caller_file", canonical_or_self(file_path).display().to_string());
+        parts.insert("caller_file", file_path.display().to_string());
         parts.insert("caller_hash", content_hash.to_string());
         parts.insert("span_start", callee_span.start.to_string());
         parts.insert("span_end", callee_span.end.to_string());
@@ -456,18 +471,22 @@ impl DefinitionCache<'_> {
         callee_span: Span,
         callee_text: &str,
     ) -> Option<(PathBuf, u32, u32)> {
-        let key = CacheStore::definition_key(file_path, content_hash, callee_span, callee_text);
+        let caller_file = workspace_path(&self.workspace_root, file_path);
+        let key = CacheStore::definition_key(caller_file, content_hash, callee_span, callee_text);
         let entry = self.store.data.definitions.get(&key)?.clone();
-        let definition_file_hash = self.file_hash(&entry.definition_file)?;
-        let resolution_fingerprint = self
-            .resolution_fingerprint(&[entry.caller_file.clone(), entry.definition_file.clone()]);
+        let definition_file = self.workspace_root.join(&entry.definition_file);
+        let definition_file_hash = self.file_hash(&definition_file)?;
+        let resolution_fingerprint = self.resolution_fingerprint(&[
+            self.workspace_root.join(&entry.caller_file),
+            definition_file.clone(),
+        ]);
         if entry.caller_hash == content_hash
             && entry.callee_span == callee_span
             && entry.callee_text == callee_text
             && entry.definition_file_hash == definition_file_hash
             && entry.resolution_fingerprint == resolution_fingerprint
         {
-            Some((entry.definition_file, entry.definition_line, entry.definition_offset))
+            Some((definition_file, entry.definition_line, entry.definition_offset))
         } else {
             None
         }
@@ -482,13 +501,19 @@ impl DefinitionCache<'_> {
         definition: (PathBuf, u32, u32),
     ) {
         let (definition_file, definition_line, definition_offset) = definition;
-        let Some(definition_file_hash) = self.file_hash(&definition_file) else {
+        let caller_file = workspace_path(&self.workspace_root, file_path).to_path_buf();
+        let definition_file = workspace_path(&self.workspace_root, &definition_file).to_path_buf();
+        if caller_file.is_absolute() || definition_file.is_absolute() {
+            return;
+        }
+        let target = self.workspace_root.join(&definition_file);
+        let Some(definition_file_hash) = self.file_hash(&target) else {
             return;
         };
-        let key = CacheStore::definition_key(file_path, &content_hash, callee_span, &callee_text);
-        let caller_file = canonical_or_self(file_path);
+        let key =
+            CacheStore::definition_key(&caller_file, &content_hash, callee_span, &callee_text);
         let resolution_fingerprint =
-            self.resolution_fingerprint(&[caller_file.clone(), definition_file.clone()]);
+            self.resolution_fingerprint(&[self.workspace_root.join(&caller_file), target]);
         self.store.data.definitions.insert(
             key,
             CachedDefinition {
@@ -581,6 +606,10 @@ impl<R: TypeResolver> TypeResolver for CachedTypeResolver<'_, R> {
 #[allow(dead_code)]
 pub fn canonical_or_self(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub fn workspace_path<'a>(root: &Path, path: &'a Path) -> &'a Path {
+    path.strip_prefix(root).unwrap_or(path)
 }
 
 pub fn hash_bytes(bytes: &[u8]) -> String {
@@ -955,11 +984,7 @@ fn is_excluded_resolution_dir(file_name: &str) -> bool {
 }
 
 fn resolution_fingerprint_path_key(workspace_root: &Path, path: &Path) -> String {
-    if let Ok(relative_path) = path.strip_prefix(workspace_root) {
-        relative_path.to_string_lossy().replace('\\', "/")
-    } else {
-        path.to_string_lossy().replace('\\', "/")
-    }
+    workspace_path(workspace_root, path).to_string_lossy().replace('\\', "/")
 }
 
 fn normalized_path(path: &Path) -> PathBuf {
@@ -1029,7 +1054,7 @@ fn is_config_reference_source(path: &Path) -> bool {
 #[allow(dead_code)]
 pub fn function_cache_key(id: &FunctionId) -> String {
     let mut parts = BTreeMap::new();
-    parts.insert("file", canonical_or_self(&id.file_path).display().to_string());
+    parts.insert("file", id.file_path.display().to_string());
     parts.insert("name", id.name.to_string());
     parts.insert("span_start", id.span.start.to_string());
     parts.insert("span_end", id.span.end.to_string());
@@ -1714,7 +1739,7 @@ mod tests {
         let source = fs::read_to_string(&caller_file).expect("caller should be readable");
         let content_hash = CacheStore::content_hash(&source);
         let span = Span { start: 0, end: 3 };
-        let key = CacheStore::definition_key(&caller_file, &content_hash, span, "foo");
+        let key = CacheStore::definition_key(Path::new("caller.ts"), &content_hash, span, "foo");
         let mut definitions = serde_json::Map::new();
         definitions.insert(
             key,
@@ -1762,7 +1787,7 @@ mod tests {
         let definition_hash =
             CacheStore::content_hash(&fs::read_to_string(&definition_file).unwrap());
         let span = Span { start: 0, end: 3 };
-        let key = CacheStore::definition_key(&caller_file, &content_hash, span, "foo");
+        let key = CacheStore::definition_key(Path::new("caller.ts"), &content_hash, span, "foo");
         let mut definitions = serde_json::Map::new();
         definitions.insert(
             key,
@@ -1943,7 +1968,7 @@ mod tests {
     }
 
     fn sample_function_id() -> FunctionId {
-        FunctionId::new(PathBuf::from("/tmp/a.ts"), "f", Span { start: 0, end: 10 })
+        FunctionId::new(PathBuf::from("a.ts"), "f", Span { start: 0, end: 10 })
     }
 
     // 診断が依存した型チェックの対象ファイルが変わったら、
@@ -1957,7 +1982,7 @@ mod tests {
         let mut store = CacheStore::load(temp_dir.path(), "workspace".to_string());
         let func_id = sample_function_id();
         let dep = TypeCheckDependency {
-            file: dep_file.clone(),
+            file: PathBuf::from("errors.ts"),
             file_hash: CacheStore::content_hash("export class A extends Error {}\n"),
             thrown: "A".to_string(),
             declared: "Error".to_string(),

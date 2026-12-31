@@ -1,5 +1,6 @@
 use crate::cache::{
-    resolution_fingerprint_entries_for_files, CacheStore, CachedExtraction, CachedTypeResolver,
+    resolution_fingerprint_entries_for_files, workspace_path, CacheStore, CachedExtraction,
+    CachedTypeResolver,
 };
 use anyhow::Result;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -72,14 +73,15 @@ impl Analyzer {
     pub fn analyze_files(&mut self, files: &[PathBuf]) -> Result<()> {
         let canonical_files: Vec<PathBuf> =
             files.iter().map(|file| file.canonicalize().unwrap_or_else(|_| file.clone())).collect();
-        let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let workspace_root = self.cache.workspace_root().to_path_buf();
         let workspace_fingerprint =
             workspace_fingerprint_for_files(&workspace_root, &self.config, &canonical_files);
         self.cache.update_workspace_fingerprint(workspace_fingerprint);
 
         for canonical in canonical_files {
-            self.entry_files.insert(canonical.clone());
-            self.analyze_file(&canonical)?;
+            let path = workspace_path(&workspace_root, &canonical).to_path_buf();
+            self.entry_files.insert(path.clone());
+            self.analyze_file(&path)?;
         }
 
         if self.config.cross_file {
@@ -170,7 +172,7 @@ impl Analyzer {
         opened_files: &mut HashSet<PathBuf>,
     ) -> HashSet<PathBuf> {
         let mut targets = HashSet::new();
-        let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let workspace_root = self.cache.workspace_root().to_path_buf();
 
         let mut calls_by_file: HashMap<PathBuf, HashSet<Span>> = HashMap::new();
         for sig in self.signatures.values() {
@@ -204,6 +206,7 @@ impl Analyzer {
                 if let Some((def_file, def_line, def_offset)) =
                     definitions.lookup(&file_path, &content_hash, callee_span, callee_text)
                 {
+                    let def_file = workspace_path(&workspace_root, &def_file).to_path_buf();
                     self.resolved_calls.insert(
                         (file_path.clone(), callee_span),
                         (def_file.clone(), def_line, def_offset),
@@ -223,19 +226,20 @@ impl Analyzer {
                         let def_path = PathBuf::from(&def.file);
                         let canonical =
                             def_path.canonicalize().unwrap_or_else(|_| def_path.clone());
+                        let target = workspace_path(&workspace_root, &canonical).to_path_buf();
                         self.resolved_calls.insert(
                             (file_path.clone(), callee_span),
-                            (canonical.clone(), def.start.line, def.start.offset),
+                            (target.clone(), def.start.line, def.start.offset),
                         );
                         definitions.update(
                             &file_path,
                             content_hash.clone(),
                             callee_span,
                             callee_text.to_string(),
-                            (canonical.clone(), def.start.line, def.start.offset),
+                            (target.clone(), def.start.line, def.start.offset),
                         );
-                        if !self.analyzed_files.contains(&canonical) {
-                            targets.insert(canonical);
+                        if !self.analyzed_files.contains(&target) {
+                            targets.insert(target);
                         }
                     }
                 }
