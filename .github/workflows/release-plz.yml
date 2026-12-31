@@ -1,68 +1,47 @@
-name: Release-plz
+# Keep this filename because npm and crates.io trust release-plz.yml.
+name: Publish
 
 on:
   push:
     branches: [main]
+  pull_request:
+    types: [closed]
+    branches: [release]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release-plz-pr:
-    name: Release-plz PR
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
-    concurrency:
-      group: release-plz-pr-${{ github.ref }}
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: release-plz/action@v0.5
-        with:
-          command: release-pr
-        env:
-          RUSTUP_TOOLCHAIN: stable
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  ci:
+    if: github.event_name == 'push' || github.event.pull_request.merged
+    uses: ./.github/workflows/ci.yml
 
-  release-plz-release:
-    name: Release-plz release
+  resolve:
+    needs: ci
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      pull-requests: read
-      id-token: write
     outputs:
-      releases_created: ${{ steps.release.outputs.releases_created }}
-      tag: ${{ steps.extract.outputs.tag }}
+      environment: ${{ steps.release.outputs.environment }}
+      version: ${{ steps.release.outputs.version }}
+      sha: ${{ steps.release.outputs.sha }}
+      tag: ${{ steps.release.outputs.tag }}
+      notes: ${{ steps.release.outputs.notes }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
       - id: release
-        uses: release-plz/action@v0.5
+        uses: 9wick/release-flow/resolve@068cdf82d8673008a7eb2e89b72709cfa14a41de # v1
         with:
-          command: release
-        env:
-          RUSTUP_TOOLCHAIN: stable
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - id: extract
-        if: steps.release.outputs.releases_created == 'true'
-        run: |
-          TAG=$(echo '${{ steps.release.outputs.releases }}' | jq -r '.[] | select(.package_name == "throw-trace") | .tag')
-          if [ -z "$TAG" ]; then
-            echo "throw-trace package not released, skipping npm publish"
-            echo "tag=" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          fi
+          production-branch: release
+          staging-branch: main
+          staging-prerelease: beta
 
   build:
     name: Build (${{ matrix.target }})
-    needs: release-plz-release
-    if: needs.release-plz-release.outputs.releases_created == 'true' && needs.release-plz-release.outputs.tag != ''
+    needs: resolve
     strategy:
       fail-fast: true
       matrix:
@@ -74,24 +53,27 @@ jobs:
             os: ubuntu-22.04-arm
             archive: tar.gz
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             archive: tar.gz
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             archive: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: bash .github/scripts/set-version.sh "$VERSION"
       - name: Add cross-compile target
         run: rustup target add ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-      - run: cargo build --release --target ${{ matrix.target }} -p throw-trace
+      - run: cargo build --locked --release --target ${{ matrix.target }} -p throw-trace
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
@@ -104,45 +86,30 @@ jobs:
         run: |
           Compress-Archive -Path target\${{ matrix.target }}\release\throw-trace.exe `
             -DestinationPath throw-trace-${{ matrix.target }}.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.target }}
           path: throw-trace-${{ matrix.target }}.*
-          retention-days: 1
-
-  github-release:
-    name: Attach binaries to GitHub Release
-    needs: [release-plz-release, build]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: binary-*
-          merge-multiple: true
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.release-plz-release.outputs.tag }}
-          files: |
-            throw-trace-*.tar.gz
-            throw-trace-*.zip
-          fail_on_unmatched_files: true
+          if-no-files-found: error
+          retention-days: 7
 
   npm-publish:
     name: Publish npm package
-    needs: [release-plz-release, build]
+    needs: [resolve, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
-      - uses: actions/download-artifact@v4
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: binary-*
           merge-multiple: true
@@ -160,13 +127,6 @@ jobs:
           unzip "artifacts/throw-trace-x86_64-pc-windows-msvc.zip" -d npm/binaries
           mv npm/binaries/throw-trace.exe \
              npm/binaries/throw-trace-x86_64-pc-windows-msvc.exe
-      - name: Sync version from release tag
-        shell: bash
-        run: |
-          VERSION="${{ needs.release-plz-release.outputs.tag }}"
-          VERSION="${VERSION#v}"
-          cd npm
-          npm version --no-git-tag-version "$VERSION"
       - name: Smoke test launcher
         shell: bash
         run: |
@@ -179,26 +139,88 @@ jobs:
           echo "$OUTPUT" | grep -q 'unsupported platform' \
             || (echo "expected error message containing 'unsupported platform', got: $OUTPUT" && exit 1)
       - name: Publish to npm
-        run: npm publish --provenance --access public
         working-directory: npm
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          DIST_TAG: ${{ needs.resolve.outputs.environment == 'prod' && 'latest' || 'beta' }}
+        run: |
+          if npm view "throw-trace@$VERSION" version > /dev/null 2>&1; then
+            echo "throw-trace@$VERSION is already published"
+            exit 0
+          fi
+          npm pkg set "version=$VERSION"
+          npm publish --tag "$DIST_TAG" --provenance --access public
+
+  crates-publish:
+    needs: [resolve, build]
+    if: needs.resolve.outputs.environment == 'prod'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - run: bash .github/scripts/set-version.sh "$VERSION"
+      - id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          for crate in throw-trace-core throw-trace-ts throw-trace; do
+            versions=$(curl -fsSL --retry 3 "https://index.crates.io/th/ro/$crate")
+            if jq -se --arg v "$VERSION" 'any(.[]; .vers == $v)' <<< "$versions"; then
+              echo "$crate@$VERSION is already published"
+              continue
+            fi
+            cargo +stable publish --allow-dirty --locked -p "$crate"
+          done
+
+  github-release:
+    needs: [resolve, npm-publish, crates-publish]
+    if: needs.resolve.outputs.environment == 'prod'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          merge-multiple: true
+      - name: Record the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          NOTES: ${{ needs.resolve.outputs.notes }}
+        run: |
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --target "$SHA" --title "$TAG" --notes "$NOTES" throw-trace-*
+          fi
 
   verify-publish:
     name: Verify published package (${{ matrix.os }})
-    needs: [release-plz-release, npm-publish]
+    needs: [resolve, npm-publish]
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-22.04-arm, macos-14, windows-latest]
+        os: [ubuntu-latest, ubuntu-22.04-arm, macos-15, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: Install and run published package
         shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
         run: |
-          VERSION="${{ needs.release-plz-release.outputs.tag }}"
-          VERSION="${VERSION#v}"
           for i in 1 2 3 4 5 6; do
             if npx -y "throw-trace@${VERSION}" --help; then exit 0; fi
             sleep 30

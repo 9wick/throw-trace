@@ -18,6 +18,9 @@ TypeScriptの`@throws` TSDoc宣言の漏れを検出する静的解析ツール�
 # npm
 npx throw-trace --help
 
+# beta（main）
+npx throw-trace@beta --help
+
 # cargo
 cargo install throw-trace
 ```
@@ -208,6 +211,10 @@ Found 3 errors in 2 files
 ## 外部ライブラリについて
 
 外部ライブラリ（npm packages、Node.js標準ライブラリ）の関数呼び出しは追跡対象外です。外部ライブラリを呼び出す境界となる関数には、手動で`@throws`を記述してください。
+
+## リリース
+
+`main` へのマージで npm の `beta` 版を公開します。正式版は [リリース手順](docs/release.md) に従って `main` から `release` への PR をマージすると公開されます。
 
 ## ライセンス
 
