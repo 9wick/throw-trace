@@ -32,6 +32,8 @@ jobs:
       - run: npm install --global typescript@6.0.3
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
       - run: cargo test --locked --release
+      - name: Run tests requiring tsserver
+        run: cargo test --locked --release -- --ignored
 
   package-check:
     name: cargo package check
