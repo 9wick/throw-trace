@@ -1,6 +1,7 @@
 mod analyzer;
 mod cache;
 mod fixer;
+mod imports;
 mod loader;
 mod reporter;
 

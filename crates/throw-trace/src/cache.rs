@@ -11,7 +11,7 @@ use throw_trace_core::{
 
 // Skeleton APIs are wired into Analyzer in later persistent-cache tasks.
 #[allow(dead_code)]
-pub const CACHE_SCHEMA_VERSION: u32 = 4;
+pub const CACHE_SCHEMA_VERSION: u32 = 5;
 
 // Skeleton APIs are wired into Analyzer in later persistent-cache tasks.
 #[allow(dead_code)]
@@ -92,9 +92,6 @@ pub struct CachedDiagnostic {
 pub struct TypeCheckDependency {
     pub file: PathBuf,
     pub file_hash: String,
-    pub thrown: String,
-    pub declared: String,
-    pub result: bool,
 }
 
 // Skeleton APIs are wired into Analyzer in later persistent-cache tasks.
@@ -105,6 +102,7 @@ pub struct CacheStore {
     workspace_root: PathBuf,
     data: CacheFile,
     dirty: bool,
+    import_scopes: BTreeMap<PathBuf, String>,
     workspace_resolution_fingerprint_cache: Option<(PathBuf, String)>,
 }
 
@@ -142,7 +140,14 @@ impl CacheStore {
             _ => (CacheFile::new(workspace_fingerprint), false),
         };
 
-        Self { path, workspace_root, data, dirty, workspace_resolution_fingerprint_cache: None }
+        Self {
+            path,
+            workspace_root,
+            data,
+            dirty,
+            import_scopes: BTreeMap::new(),
+            workspace_resolution_fingerprint_cache: None,
+        }
     }
 
     pub fn load_deferred_workspace_validation(
@@ -176,11 +181,23 @@ impl CacheStore {
             _ => (CacheFile::new(initial_workspace_fingerprint), false),
         };
 
-        Self { path, workspace_root, data, dirty, workspace_resolution_fingerprint_cache: None }
+        Self {
+            path,
+            workspace_root,
+            data,
+            dirty,
+            import_scopes: BTreeMap::new(),
+            workspace_resolution_fingerprint_cache: None,
+        }
     }
 
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
+    }
+
+    fn type_input_hash(&self, path: &Path, source: &str) -> String {
+        let file = workspace_path(&self.workspace_root, path);
+        self.import_scopes.get(file).cloned().unwrap_or_else(|| Self::content_hash(source))
     }
 
     pub fn lookup_extraction(
@@ -209,12 +226,20 @@ impl CacheStore {
         self.dirty = true;
     }
 
+    pub fn set_import_scopes(&mut self, scopes: BTreeMap<PathBuf, String>) {
+        self.import_scopes = scopes;
+    }
+
     pub fn update_workspace_fingerprint(&mut self, workspace_fingerprint: String) {
         if self.data.workspace_fingerprint == workspace_fingerprint {
             return;
         }
 
         self.data.workspace_fingerprint = workspace_fingerprint;
+        self.clear_semantic_results();
+    }
+
+    pub fn clear_semantic_results(&mut self) {
         self.data.definitions.clear();
         self.data.diagnostics.clear();
         self.data.type_checks.clear();
@@ -239,7 +264,7 @@ impl CacheStore {
         }
         for dep in &entry.type_check_dependencies {
             let source = fs::read_to_string(self.workspace_root.join(&dep.file)).ok()?;
-            if Self::content_hash(&source) != dep.file_hash {
+            if self.type_input_hash(&dep.file, &source) != dep.file_hash {
                 return None;
             }
         }
@@ -371,7 +396,11 @@ impl CacheStore {
 
     pub fn definitions(&mut self, workspace_root: &Path) -> DefinitionCache<'_> {
         let workspace_root = canonical_or_self(workspace_root);
-        let workspace_fingerprint = self.workspace_resolution_fingerprint(&workspace_root);
+        let workspace_fingerprint = if self.import_scopes.is_empty() {
+            self.workspace_resolution_fingerprint(&workspace_root)
+        } else {
+            self.data.workspace_fingerprint.clone()
+        };
         DefinitionCache {
             store: self,
             workspace_root,
@@ -449,6 +478,10 @@ impl DefinitionCache<'_> {
     fn resolution_fingerprint(&mut self, files: &[PathBuf]) -> String {
         let mut entries = BTreeMap::new();
         for file in files {
+            let relative = workspace_path(&self.workspace_root, file);
+            if let Some(scope) = self.store.import_scopes.get(relative) {
+                entries.insert(format!("import:{}", relative.display()), scope.clone());
+            }
             let parent = file.parent().unwrap_or_else(|| Path::new("."));
             let file_entries =
                 self.ancestor_entries.entry(parent.to_path_buf()).or_insert_with(|| {
@@ -564,7 +597,7 @@ impl<R: TypeResolver> TypeResolver for CachedTypeResolver<'_, R> {
         let Ok(source) = fs::read_to_string(file_path) else {
             return self.inner.is_assignable_to(file_path, thrown_type, declared_type);
         };
-        let file_hash = CacheStore::content_hash(&source);
+        let file_hash = self.cache.type_input_hash(file_path, &source);
 
         let result = if let Some(result) = self.cache.lookup_type_check(
             file_path,
@@ -587,17 +620,17 @@ impl<R: TypeResolver> TypeResolver for CachedTypeResolver<'_, R> {
             result
         };
 
-        self.recorded.push(TypeCheckDependency {
-            file: file_path.to_path_buf(),
-            file_hash,
-            thrown: thrown_type.to_string(),
-            declared: declared_type.to_string(),
-            result,
-        });
+        self.recorded.push(TypeCheckDependency { file: file_path.to_path_buf(), file_hash });
         result
     }
 
     fn resolve_type(&mut self, file_path: &Path, span: Span) -> Option<String> {
+        if let Ok(source) = fs::read_to_string(file_path) {
+            self.recorded.push(TypeCheckDependency {
+                file: file_path.to_path_buf(),
+                file_hash: self.cache.type_input_hash(file_path, &source),
+            });
+        }
         self.inner.resolve_type(file_path, span)
     }
 }
@@ -1955,6 +1988,7 @@ mod tests {
             workspace_root: canonical_or_self(temp_dir.path()),
             data,
             dirty: true,
+            import_scopes: BTreeMap::new(),
             workspace_resolution_fingerprint_cache: None,
         };
 
@@ -1984,9 +2018,6 @@ mod tests {
         let dep = TypeCheckDependency {
             file: PathBuf::from("errors.ts"),
             file_hash: CacheStore::content_hash("export class A extends Error {}\n"),
-            thrown: "A".to_string(),
-            declared: "Error".to_string(),
-            result: true,
         };
         store.update_diagnostic(&func_id, "fp".to_string(), vec![dep], None);
 
@@ -2029,9 +2060,6 @@ mod tests {
         let recorded = resolver.take_recorded();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].file_hash, CacheStore::content_hash(content));
-        assert_eq!(recorded[0].thrown, "Thrown");
-        assert_eq!(recorded[0].declared, "Declared");
-        assert!(recorded[0].result);
         assert!(resolver.take_recorded().is_empty(), "take_recorded should drain");
 
         // 2回目はキャッシュヒット経路だが、依存としては同様に記録される

@@ -3,7 +3,7 @@ use crate::cache::{
     CachedTypeResolver,
 };
 use anyhow::Result;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use throw_trace_core::{
@@ -74,8 +74,24 @@ impl Analyzer {
         let canonical_files: Vec<PathBuf> =
             files.iter().map(|file| file.canonicalize().unwrap_or_else(|_| file.clone())).collect();
         let workspace_root = self.cache.workspace_root().to_path_buf();
-        let workspace_fingerprint =
-            workspace_fingerprint_for_files(&workspace_root, &self.config, &canonical_files);
+        let scopes = match throw_trace_ts::tsserver::which_tsserver() {
+            Ok(server) => {
+                crate::imports::scopes(&canonical_files, &server).unwrap_or_else(|error| {
+                    eprintln!(
+                        "warning: cannot validate imports, reusing only file extraction: {error}"
+                    );
+                    self.cache.clear_semantic_results();
+                    BTreeMap::new()
+                })
+            }
+            Err(_) => BTreeMap::new(),
+        };
+        let workspace_fingerprint = if scopes.is_empty() {
+            workspace_fingerprint_for_files(&workspace_root, &self.config, &canonical_files)
+        } else {
+            initial_workspace_fingerprint(&self.config)
+        };
+        self.cache.set_import_scopes(scopes);
         self.cache.update_workspace_fingerprint(workspace_fingerprint);
 
         for canonical in canonical_files {
@@ -309,7 +325,7 @@ impl Analyzer {
 
         let all_diagnostics = if let Ok(resolver) = TsServerTypeResolver::new() {
             let fingerprints = self.dependency_fingerprints(&function_ids, "tsserver");
-            let scope_fingerprint = self.type_environment_fingerprint();
+            let scope_fingerprint = self.cache.workspace_fingerprint().to_owned();
             let mut resolver =
                 CachedTypeResolver::new(&mut self.cache, resolver, scope_fingerprint);
             let mut diagnostics = Vec::new();
@@ -466,8 +482,6 @@ impl Analyzer {
         let shared_parts: Vec<(String, String)> = vec![
             ("resolver_mode".to_string(), resolver_mode.to_string()),
             ("workspace_fingerprint".to_string(), self.cache.workspace_fingerprint().to_string()),
-            ("method_signatures".to_string(), self.method_signatures_hash()),
-            ("type_relations".to_string(), self.type_relations_hash()),
         ];
 
         function_ids
@@ -500,27 +514,6 @@ impl Analyzer {
         }
 
         CacheStore::stable_json_hash(&parts)
-    }
-
-    fn method_signatures_hash(&self) -> String {
-        let mut methods = self.method_signatures.clone();
-        methods.sort_by_key(method_signature_sort_key);
-        CacheStore::stable_json_hash(&methods)
-    }
-
-    fn type_relations_hash(&self) -> String {
-        let mut relations = self.type_relations.clone();
-        relations.sort_by_key(type_relation_sort_key);
-        CacheStore::stable_json_hash(&relations)
-    }
-
-    // 型チェック結果の有効範囲: 解析対象の型階層 (type_relations) と
-    // 解決設定 (workspace_fingerprint) が変わらない限り再利用できる
-    fn type_environment_fingerprint(&self) -> String {
-        CacheStore::stable_json_hash(&(
-            self.cache.workspace_fingerprint(),
-            self.type_relations_hash(),
-        ))
     }
 
     fn captured_sources(&self, func_id: &FunctionId) -> Vec<FunctionId> {
@@ -593,7 +586,7 @@ impl Analyzer {
 
     pub fn generate_lsp_violations(&mut self) -> Vec<LspViolation> {
         let all_violations = if let Ok(resolver) = TsServerTypeResolver::new() {
-            let scope_fingerprint = self.type_environment_fingerprint();
+            let scope_fingerprint = self.cache.workspace_fingerprint().to_owned();
             let mut resolver =
                 CachedTypeResolver::new(&mut self.cache, resolver, scope_fingerprint);
             generate_lsp_violations(
@@ -625,36 +618,6 @@ fn function_id_sort_key(id: &FunctionId) -> (String, String, u32, u32) {
     (path_sort_key(&id.file_path), id.name.to_string(), id.span.start, id.span.end)
 }
 
-fn method_signature_sort_key(
-    method: &MethodSignature,
-) -> (String, String, u32, u32, String, u32, u32) {
-    (
-        path_sort_key(&method.type_id.file_path),
-        method.type_id.name.to_string(),
-        method.type_id.span.start,
-        method.type_id.span.end,
-        method.method_name.to_string(),
-        method.method_span.start,
-        method.method_span.end,
-    )
-}
-
-fn type_relation_sort_key(
-    relation: &TypeRelation,
-) -> (String, String, u32, u32, String, String, u32, u32, String) {
-    (
-        path_sort_key(&relation.child.file_path),
-        relation.child.name.to_string(),
-        relation.child.span.start,
-        relation.child.span.end,
-        path_sort_key(&relation.parent.file_path),
-        relation.parent.name.to_string(),
-        relation.parent.span.start,
-        relation.parent.span.end,
-        format!("{:?}", relation.kind),
-    )
-}
-
 fn span_list_sort_key(spans: &[Span]) -> Vec<(u32, u32)> {
     spans.iter().map(|span| (span.start, span.end)).collect()
 }
@@ -674,7 +637,7 @@ fn initial_workspace_fingerprint(config: &AnalyzerConfig) -> String {
         config.max_depth,
         config.max_files,
         config.cross_file,
-        "initial-without-resolution-scan",
+        "import-graph-v1",
     ))
 }
 
