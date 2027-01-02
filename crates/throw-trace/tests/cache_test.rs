@@ -291,3 +291,65 @@ fn external_source_is_checked_without_storing_its_path() {
     assert!(raw.contains("local.ts"));
     assert!(!raw.contains("external.ts"));
 }
+
+#[test]
+#[ignore = "requires tsserver installed"]
+fn cached_definition_follows_re_exports_but_ignores_unrelated_projects() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("app.ts"),
+        "import { run } from './api'; export function main() { run(); }",
+    )
+    .unwrap();
+    fs::write(root.join("api.ts"), "export { run } from './safe';").unwrap();
+    fs::write(root.join("safe.ts"), "export function run() {}").unwrap();
+    fs::write(root.join("unsafe.ts"), "export function run() { throw new Error(); }").unwrap();
+    let check = || {
+        Command::cargo_bin("throw-trace")
+            .unwrap()
+            .current_dir(root)
+            .args(["check", "app.ts"])
+            .assert()
+    };
+    check().success();
+    let path = root.join(".throw-trace/cache.json");
+    let raw = fs::read_to_string(&path).unwrap();
+    let cache: Value = serde_json::from_str(&raw).unwrap();
+    assert!(!cache["definitions"].as_object().unwrap().is_empty());
+    let marked = format!("{raw}\n");
+    fs::write(&path, &marked).unwrap();
+    fs::create_dir_all(root.join(".tmp/cold-cli-123")).unwrap();
+    fs::write(root.join(".tmp/cold-cli-123/package.json"), "{}").unwrap();
+    check().success();
+    assert_eq!(fs::read_to_string(path).unwrap(), marked);
+    fs::write(root.join("api.ts"), "export { run } from './unsafe';").unwrap();
+    check().code(1).stdout(predicate::str::contains("Error"));
+}
+
+#[test]
+#[ignore = "requires tsserver installed"]
+fn imported_type_change_invalidates_diagnostics_across_cycle() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("tsconfig.json"), r#"{"compilerOptions":{"paths":{"@api":["./api.ts"]}}}"#)
+        .unwrap();
+    fs::write(root.join("app.ts"), "import type { Allowed } from '@api';\n/** @throws {Allowed} */\nexport function main() { throw new TypeError(); }").unwrap();
+    fs::write(
+        root.join("api.ts"),
+        "export type { Allowed } from './errors'; export type Kind = string;",
+    )
+    .unwrap();
+    let errors = root.join("errors.ts");
+    fs::write(&errors, "export type Allowed = Error;").unwrap();
+    let check = || {
+        Command::cargo_bin("throw-trace")
+            .unwrap()
+            .current_dir(root)
+            .args(["check", "app.ts"])
+            .assert()
+    };
+    check().success();
+    fs::write(&errors, "import type { Kind } from './api'; export type Allowed = Kind;").unwrap();
+    check().code(1).stdout(predicate::str::contains("TypeError"));
+}

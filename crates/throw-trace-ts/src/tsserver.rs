@@ -512,7 +512,7 @@ fn type_from_quick_info(display: &str) -> Option<&str> {
     None
 }
 
-fn which_tsserver() -> Result<String, TsServerError> {
+pub fn which_tsserver() -> Result<String, TsServerError> {
     let node_modules_path = "node_modules/.bin/tsserver";
     if Path::new(node_modules_path).exists() {
         return Ok(node_modules_path.to_string());
