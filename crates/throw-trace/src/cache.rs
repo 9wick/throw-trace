@@ -11,12 +11,27 @@ use throw_trace_core::{
 
 // Skeleton APIs are wired into Analyzer in later persistent-cache tasks.
 #[allow(dead_code)]
-pub const CACHE_SCHEMA_VERSION: u32 = 5;
+pub const CACHE_SCHEMA_VERSION: u32 = 6;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedRun {
+    pub inputs: crate::inputs::Inputs,
+    pub scopes: BTreeMap<PathBuf, String>,
+    pub check: Option<Checked>,
+    pub fix_clean: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Checked {
+    pub diagnostics: Vec<Diagnostic>,
+    pub violations: Vec<throw_trace_core::LspViolation>,
+}
 
 // Skeleton APIs are wired into Analyzer in later persistent-cache tasks.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheFile {
+    pub run: Option<CachedRun>,
     pub schema_version: u32,
     pub tool_version: String,
     pub workspace_fingerprint: String,
@@ -29,6 +44,7 @@ pub struct CacheFile {
 impl CacheFile {
     pub fn new(workspace_fingerprint: String) -> Self {
         Self {
+            run: None,
             schema_version: CACHE_SCHEMA_VERSION,
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             workspace_fingerprint,
@@ -129,6 +145,7 @@ impl CacheStore {
                             definitions: BTreeMap::new(),
                             diagnostics: BTreeMap::new(),
                             type_checks: BTreeMap::new(),
+                            run: None,
                             ..cache
                         },
                         true,
@@ -172,6 +189,7 @@ impl CacheStore {
                             definitions: BTreeMap::new(),
                             diagnostics: BTreeMap::new(),
                             type_checks: BTreeMap::new(),
+                            run: None,
                             ..cache
                         },
                         true,
@@ -239,7 +257,17 @@ impl CacheStore {
         self.clear_semantic_results();
     }
 
+    pub fn take_run(&mut self) -> Option<CachedRun> {
+        self.data.run.take()
+    }
+
+    pub fn store_run(&mut self, run: CachedRun) {
+        self.data.run = Some(run);
+        self.dirty = true;
+    }
+
     pub fn clear_semantic_results(&mut self) {
+        self.data.run = None;
         self.data.definitions.clear();
         self.data.diagnostics.clear();
         self.data.type_checks.clear();
@@ -576,6 +604,10 @@ pub struct CachedTypeResolver<'a, R> {
 impl<'a, R> CachedTypeResolver<'a, R> {
     pub fn new(cache: &'a mut CacheStore, inner: R, scope_fingerprint: String) -> Self {
         Self { cache, inner, scope_fingerprint, recorded: Vec::new() }
+    }
+
+    pub fn inner(&self) -> &R {
+        &self.inner
     }
 
     pub fn cache_mut(&mut self) -> &mut CacheStore {

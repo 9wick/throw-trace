@@ -2,13 +2,13 @@ mod analyzer;
 mod cache;
 mod fixer;
 mod imports;
+mod inputs;
 mod loader;
 mod reporter;
 
 use analyzer::Analyzer;
 use anyhow::Result;
 use clap::Parser;
-use fixer::fix_files;
 use loader::FileLoader;
 use reporter::{report, OutputFormat};
 use std::process::ExitCode;
@@ -78,10 +78,8 @@ fn run() -> Result<ExitCode> {
             }
 
             let mut analyzer = Analyzer::new();
-            analyzer.analyze_files(&files)?;
-
-            let diagnostics = analyzer.generate_diagnostics();
-            let lsp_violations = analyzer.generate_lsp_violations();
+            let cache::Checked { diagnostics, violations: lsp_violations } =
+                analyzer.check(&files)?;
 
             report(&diagnostics, &lsp_violations, files.len(), output_format)?;
 
@@ -101,10 +99,7 @@ fn run() -> Result<ExitCode> {
             }
 
             let mut analyzer = Analyzer::new();
-            analyzer.analyze_files(&files)?;
-
-            let contracts = analyzer.generate_throw_contracts();
-            let fixed_count = fix_files(&contracts)?;
+            let fixed_count = analyzer.fix(&files)?;
 
             println!("Fixed {fixed_count} file(s)");
             Ok(ExitCode::SUCCESS)

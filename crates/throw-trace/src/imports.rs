@@ -3,7 +3,13 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-pub fn scopes(files: &[PathBuf], server: &str) -> Result<BTreeMap<PathBuf, String>> {
+#[derive(serde::Deserialize)]
+pub struct Analysis {
+    pub scopes: BTreeMap<PathBuf, String>,
+    pub inputs: Option<crate::inputs::Inputs>,
+}
+
+pub fn scopes(files: &[PathBuf], server: &str) -> Result<Analysis> {
     let mut child = Command::new("node")
         .args(["--input-type=module", "-e", include_str!("imports.mjs")])
         .stdin(Stdio::piped())

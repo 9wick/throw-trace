@@ -353,3 +353,73 @@ fn imported_type_change_invalidates_diagnostics_across_cycle() {
     fs::write(&errors, "import type { Kind } from './api'; export type Allowed = Kind;").unwrap();
     check().code(1).stdout(predicate::str::contains("TypeError"));
 }
+
+#[test]
+#[ignore = "requires tsserver installed"]
+fn unchanged_check_needs_no_node_and_new_resolution_candidates_invalidate_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("api")).unwrap();
+    fs::write(
+        root.join("app.ts"),
+        "import { run } from './api'; export function main() { run(); }",
+    )
+    .unwrap();
+    fs::write(root.join("api/index.ts"), "export function run() {}").unwrap();
+    fs::write(
+        root.join("observe.cjs"),
+        "require('node:fs').writeFileSync(process.env.MARKER, 'started')",
+    )
+    .unwrap();
+    let marker = root.join("node-started");
+    let run = |action: &str| {
+        Command::cargo_bin("throw-trace")
+            .unwrap()
+            .current_dir(root)
+            .env("MARKER", &marker)
+            .env("NODE_OPTIONS", "--require=./observe.cjs")
+            .args([action, "app.ts"])
+            .assert()
+    };
+    run("check").success();
+    fs::remove_file(&marker).unwrap();
+    run("check").success();
+    assert!(!marker.exists(), "unchanged check started Node");
+    run("fix").success();
+    if marker.exists() {
+        fs::remove_file(&marker).unwrap();
+    }
+    run("fix").success().stdout(predicate::str::contains("Fixed 0"));
+    run("check").success();
+    assert!(!marker.exists(), "unchanged fix or check started Node");
+    fs::write(root.join("api.ts"), "export function run() { throw new Error(); }").unwrap();
+    run("check").code(1).stdout(predicate::str::contains("Error"));
+    fs::remove_file(root.join("api.ts")).unwrap();
+    run("check").success();
+}
+
+#[test]
+#[ignore = "requires tsserver installed"]
+fn excluded_global_declarations_are_still_check_inputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("tsconfig.json"), r#"{"include":["*.ts"]}"#).unwrap();
+    fs::write(
+        root.join("app.ts"),
+        "/** @throws {Allowed} */\nexport function main() { throw new TypeError(); }",
+    )
+    .unwrap();
+    let types = root.join("types.test.ts");
+    let check = || {
+        Command::cargo_bin("throw-trace")
+            .unwrap()
+            .current_dir(root)
+            .args(["check", "app.ts", "--exclude", "**/*.test.ts"])
+            .assert()
+    };
+    check().code(1);
+    fs::write(&types, "export {}; declare global { type Allowed = Error; }").unwrap();
+    check().success();
+    fs::write(&types, "export {}; declare global { type Allowed = string; }").unwrap();
+    check().code(1).stdout(predicate::str::contains("TypeError"));
+}

@@ -30,9 +30,9 @@ impl FileLoader {
                 for entry in WalkBuilder::new(path).build() {
                     let entry = entry?;
                     let entry_path = entry.path();
-                    if entry_path.is_file()
-                        && Self::is_ts_file(entry_path)
+                    if Self::is_ts_file(entry_path)
                         && !self.is_excluded(entry_path)
+                        && entry_path.is_file()
                     {
                         files.push(entry_path.to_path_buf());
                     }
