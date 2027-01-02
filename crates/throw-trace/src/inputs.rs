@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Inputs {
     pub entries: Vec<PathBuf>,
-    server: PathBuf,
+    pub server: PathBuf,
     pub files: BTreeMap<PathBuf, String>,
     file_probes: BTreeMap<PathBuf, bool>,
     directory_probes: BTreeMap<PathBuf, bool>,
@@ -16,24 +16,27 @@ pub struct Inputs {
 }
 
 impl Inputs {
-    pub fn matches(&self, entries: &[PathBuf], server: &Path, root: &Path) -> bool {
-        self.entries == entries
-            && self.server == server
-            && self.file_probes.iter().all(|(path, exists)| path.is_file() == *exists)
-            && self.directory_probes.iter().all(|(path, exists)| path.is_dir() == *exists)
-            && self
-                .listings
-                .iter()
-                .all(|(path, names)| listing(path).is_ok_and(|current| &current == names))
-            && self.realpaths.iter().all(|(path, target)| {
-                path.canonicalize().is_ok_and(|actual| {
-                    root.join(target).canonicalize().is_ok_and(|expected| actual == expected)
-                })
+    // Only observations that still hold may be inherited by a graph node.
+    pub fn retain_valid(&mut self, root: &Path) -> bool {
+        let count = |this: &Self| {
+            this.files.len()
+                + this.file_probes.len()
+                + this.directory_probes.len()
+                + this.listings.len()
+                + this.realpaths.len()
+        };
+        let before = count(self);
+        self.file_probes.retain(|path, exists| path.is_file() == *exists);
+        self.directory_probes.retain(|path, exists| path.is_dir() == *exists);
+        self.listings.retain(|path, names| listing(path).is_ok_and(|current| current == *names));
+        self.realpaths.retain(|path, target| {
+            path.canonicalize().is_ok_and(|actual| {
+                root.join(target).canonicalize().is_ok_and(|expected| actual == expected)
             })
-            && self
-                .files
-                .iter()
-                .all(|(path, hash)| fs::read(path).is_ok_and(|bytes| hash_bytes(&bytes) == *hash))
+        });
+        self.files
+            .retain(|path, hash| fs::read(path).is_ok_and(|bytes| hash_bytes(&bytes) == *hash));
+        count(self) == before
     }
 }
 

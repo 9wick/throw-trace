@@ -11,14 +11,38 @@ use throw_trace_core::{
 
 // Skeleton APIs are wired into Analyzer in later persistent-cache tasks.
 #[allow(dead_code)]
-pub const CACHE_SCHEMA_VERSION: u32 = 6;
+pub const CACHE_SCHEMA_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedRun {
     pub inputs: crate::inputs::Inputs,
+    pub graph: crate::imports::Graph,
     pub scopes: BTreeMap<PathBuf, String>,
     pub check: Option<Checked>,
     pub fix_clean: bool,
+}
+
+impl CachedRun {
+    pub fn refresh(
+        inputs: crate::inputs::Inputs,
+        graph: crate::imports::Graph,
+        scopes: &BTreeMap<PathBuf, String>,
+        previous: Option<Self>,
+    ) -> Self {
+        let reusable = previous.filter(|saved| {
+            saved.inputs.entries == inputs.entries
+                && inputs.entries.iter().all(|entry| {
+                    scopes.get(entry).is_some_and(|scope| saved.scopes.get(entry) == Some(scope))
+                })
+        });
+        Self {
+            inputs,
+            graph,
+            scopes: scopes.clone(),
+            fix_clean: reusable.as_ref().is_some_and(|saved| saved.fix_clean),
+            check: reusable.and_then(|saved| saved.check),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

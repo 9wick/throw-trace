@@ -73,8 +73,11 @@ impl Analyzer {
     }
 
     pub fn check(&mut self, files: &[PathBuf]) -> Result<Checked> {
-        let entries = self.prepare(files)?;
-        if let Some(result) = self.run.as_mut().and_then(|run| run.check.take()) {
+        let (entries, refreshed) = self.prepare(files)?;
+        if let Some(result) = self.run.as_ref().and_then(|run| run.check.clone()) {
+            if refreshed {
+                self.finish();
+            }
             return Ok(result);
         }
         self.analyze_files(entries)?;
@@ -90,8 +93,11 @@ impl Analyzer {
     }
 
     pub fn fix(&mut self, files: &[PathBuf]) -> Result<usize> {
-        let entries = self.prepare(files)?;
+        let (entries, refreshed) = self.prepare(files)?;
         if self.run.as_ref().is_some_and(|run| run.fix_clean) {
+            if refreshed {
+                self.finish();
+            }
             return Ok(0);
         }
         self.analyze_files(entries)?;
@@ -118,7 +124,7 @@ impl Analyzer {
         }
     }
 
-    fn prepare(&mut self, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    fn prepare(&mut self, files: &[PathBuf]) -> Result<(Vec<PathBuf>, bool)> {
         let canonical_files =
             files.iter().map(|file| file.canonicalize()).collect::<std::io::Result<Vec<_>>>()?;
         let workspace_root = self.cache.workspace_root().to_path_buf();
@@ -129,23 +135,23 @@ impl Analyzer {
         self.entry_files.extend(entries.iter().cloned());
         let scopes = match throw_trace_ts::tsserver::which_tsserver() {
             Ok(server) => {
-                if let Some(saved) = self.cache.take_run() {
-                    if self.cache.workspace_fingerprint()
-                        == initial_workspace_fingerprint(&self.config)
-                        && saved.inputs.matches(&entries, Path::new(&server), &workspace_root)
+                let mut previous = self.cache.take_run().filter(|saved| {
+                    saved.inputs.server == Path::new(&server)
+                        && self.cache.workspace_fingerprint()
+                            == initial_workspace_fingerprint(&self.config)
+                });
+                if let Some(saved) = &mut previous {
+                    if saved.inputs.retain_valid(&workspace_root) && saved.inputs.entries == entries
                     {
                         self.cache.set_import_scopes(saved.scopes.clone());
-                        self.run = Some(saved);
-                        return Ok(entries);
+                        self.run = previous;
+                        return Ok((entries, false));
                     }
                 }
-                match crate::imports::scopes(&canonical_files, &server) {
+                match crate::imports::scopes(&canonical_files, &server, previous.as_ref()) {
                     Ok(analysis) => {
-                        self.run = analysis.inputs.map(|inputs| CachedRun {
-                            inputs,
-                            scopes: analysis.scopes.clone(),
-                            check: None,
-                            fix_clean: false,
+                        self.run = analysis.inputs.map(|inputs| {
+                            CachedRun::refresh(inputs, analysis.graph, &analysis.scopes, previous)
                         });
                         analysis.scopes
                     }
@@ -166,7 +172,7 @@ impl Analyzer {
         self.cache.set_import_scopes(scopes);
         self.cache.update_workspace_fingerprint(workspace_fingerprint);
 
-        Ok(entries)
+        Ok((entries, true))
     }
 
     fn analyze_files(&mut self, paths: Vec<PathBuf>) -> Result<()> {
