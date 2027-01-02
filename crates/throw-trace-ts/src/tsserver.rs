@@ -54,17 +54,27 @@ pub struct Position {
 }
 
 pub struct TsServer {
+    executable: String,
+    connection: Option<Connection>,
+    seq: AtomicU32,
+}
+
+struct Connection {
     process: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
-    seq: AtomicU32,
 }
 
 impl TsServer {
     pub fn new() -> Result<Self, TsServerError> {
-        let tsserver_path = which_tsserver()?;
+        Ok(Self { executable: which_tsserver()?, connection: None, seq: AtomicU32::new(0) })
+    }
 
-        let mut process = Command::new(tsserver_path)
+    fn connect(&mut self) -> Result<&mut Connection, TsServerError> {
+        if let Some(ref mut connection) = self.connection {
+            return Ok(connection);
+        }
+        let mut process = Command::new(&self.executable)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -73,7 +83,7 @@ impl TsServer {
         let stdin = process.stdin.take().expect("stdin should be piped");
         let stdout = BufReader::new(process.stdout.take().expect("stdout should be piped"));
 
-        Ok(Self { process, stdin, stdout, seq: AtomicU32::new(0) })
+        Ok(self.connection.insert(Connection { process, stdin, stdout }))
     }
 
     fn next_seq(&self) -> u32 {
@@ -89,8 +99,9 @@ impl TsServer {
         let request = Request { seq, msg_type: "request", command, arguments };
 
         let json = serde_json::to_string(&request)?;
-        writeln!(self.stdin, "{json}")?;
-        self.stdin.flush()?;
+        let connection = self.connect()?;
+        writeln!(connection.stdin, "{json}")?;
+        connection.stdin.flush()?;
 
         Ok(seq)
     }
@@ -98,7 +109,9 @@ impl TsServer {
     fn read_response(&mut self, expected_seq: u32) -> Result<Response, TsServerError> {
         loop {
             let mut line = String::new();
-            self.stdout.read_line(&mut line)?;
+            if self.connect()?.stdout.read_line(&mut line)? == 0 {
+                return Err(TsServerError::ServerError("tsserver closed stdout".into()));
+            }
 
             let line = line.trim();
             if line.is_empty() || line.starts_with("Content-Length:") {
@@ -277,15 +290,17 @@ impl TsServer {
     }
 }
 
-impl Drop for TsServer {
+impl Drop for Connection {
     fn drop(&mut self) {
         let _ = self.process.kill();
+        let _ = self.process.wait();
     }
 }
 
 /// Type resolver implementation using tsserver.
 pub struct TsServerTypeResolver {
     server: TsServer,
+    failed: bool,
     opened_files: std::collections::HashSet<std::path::PathBuf>,
     check_cache: std::collections::HashMap<(std::path::PathBuf, String, String), bool>,
 }
@@ -294,15 +309,20 @@ impl TsServerTypeResolver {
     pub fn new() -> Result<Self, TsServerError> {
         Ok(Self {
             server: TsServer::new()?,
+            failed: false,
             opened_files: std::collections::HashSet::new(),
             check_cache: std::collections::HashMap::new(),
         })
     }
 
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
     fn ensure_file_open(&mut self, file_path: &Path) -> Result<(), TsServerError> {
         let canonical = file_path.canonicalize().unwrap_or_else(|_| file_path.to_path_buf());
         if !self.opened_files.contains(&canonical) {
-            self.server.open_file(file_path)?;
+            self.server.open_file(file_path).inspect_err(|_| self.failed = true)?;
             self.opened_files.insert(canonical);
         }
         Ok(())
@@ -394,21 +414,24 @@ impl throw_trace_core::TypeResolver for TsServerTypeResolver {
             + u64::try_from(check_code.lines().count()).expect("line count fits u64");
 
         if self.server.update_open(file_path, end_line, end_col, &check_code).is_err() {
+            self.failed = true;
             return thrown_type == declared_type;
         }
 
-        let result = match self.server.semantic_diagnostics(file_path) {
-            Ok(diagnostics) => !diagnostics.iter().any(|diagnostic| {
+        let result = if let Ok(diagnostics) = self.server.semantic_diagnostics(file_path) {
+            !diagnostics.iter().any(|diagnostic| {
                 let line = diagnostic
                     .get("start")
                     .and_then(|start| start.get("line"))
                     .and_then(serde_json::Value::as_u64);
                 line.is_some_and(|line| line >= check_line && line <= check_end_line)
-            }),
-            Err(_) => thrown_type == declared_type,
+            })
+        } else {
+            self.failed = true;
+            thrown_type == declared_type
         };
 
-        let _ = self.server.reload_file(file_path);
+        self.failed |= self.server.reload_file(file_path).is_err();
 
         self.check_cache.insert(cache_key, result);
         result
@@ -440,7 +463,11 @@ impl throw_trace_core::TypeResolver for TsServerTypeResolver {
         };
         let (line, col) = byte_offset_to_line_col(&source, query_offset);
 
-        let display = self.server.quick_info(file_path, line, col).ok()??;
+        let display = self
+            .server
+            .quick_info(file_path, line, col)
+            .inspect_err(|_| self.failed = true)
+            .ok()??;
 
         type_from_quick_info(&display).map(normalize_type_display)
     }
@@ -512,18 +539,26 @@ fn type_from_quick_info(display: &str) -> Option<&str> {
     None
 }
 
-fn which_tsserver() -> Result<String, TsServerError> {
+pub fn which_tsserver() -> Result<String, TsServerError> {
     let node_modules_path = "node_modules/.bin/tsserver";
     if Path::new(node_modules_path).exists() {
         return Ok(node_modules_path.to_string());
     }
 
-    if let Ok(output) = Command::new("which").arg("tsserver").output() {
-        if output.status.success() {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !path.is_empty() {
-                return Ok(path);
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let path = dir.join("tsserver");
+            if !path.is_file() {
+                continue;
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if !path.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0) {
+                    continue;
+                }
+            }
+            return Ok(path.to_string_lossy().into_owned());
         }
     }
 
