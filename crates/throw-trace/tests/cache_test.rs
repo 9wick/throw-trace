@@ -353,3 +353,172 @@ fn imported_type_change_invalidates_diagnostics_across_cycle() {
     fs::write(&errors, "import type { Kind } from './api'; export type Allowed = Kind;").unwrap();
     check().code(1).stdout(predicate::str::contains("TypeError"));
 }
+
+#[test]
+#[ignore = "requires tsserver installed"]
+fn unchanged_check_needs_no_node_and_new_resolution_candidates_invalidate_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("api")).unwrap();
+    fs::write(
+        root.join("app.ts"),
+        "import { run } from './api'; export function main() { run(); }",
+    )
+    .unwrap();
+    fs::write(root.join("api/index.ts"), "export function run() {}").unwrap();
+    fs::write(
+        root.join("observe.cjs"),
+        "require('node:fs').writeFileSync(process.env.MARKER, 'started')",
+    )
+    .unwrap();
+    let marker = root.join("node-started");
+    let run = |action: &str| {
+        Command::cargo_bin("throw-trace")
+            .unwrap()
+            .current_dir(root)
+            .env("MARKER", &marker)
+            .env("NODE_OPTIONS", "--require=./observe.cjs")
+            .args([action, "app.ts"])
+            .assert()
+    };
+    run("check").success();
+    fs::remove_file(&marker).unwrap();
+    run("check").success();
+    assert!(!marker.exists(), "unchanged check started Node");
+    run("fix").success();
+    if marker.exists() {
+        fs::remove_file(&marker).unwrap();
+    }
+    run("fix").success().stdout(predicate::str::contains("Fixed 0"));
+    run("check").success();
+    assert!(!marker.exists(), "unchanged fix or check started Node");
+    fs::write(root.join("api.ts"), "export function run() { throw new Error(); }").unwrap();
+    run("check").code(1).stdout(predicate::str::contains("Error"));
+    fs::remove_file(root.join("api.ts")).unwrap();
+    run("check").success();
+}
+
+#[test]
+#[ignore = "requires tsserver installed"]
+fn excluded_global_declarations_are_still_check_inputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("tsconfig.json"), r#"{"include":["*.ts"]}"#).unwrap();
+    fs::write(
+        root.join("app.ts"),
+        "/** @throws {Allowed} */\nexport function main() { throw new TypeError(); }",
+    )
+    .unwrap();
+    let types = root.join("types.test.ts");
+    let check = || {
+        Command::cargo_bin("throw-trace")
+            .unwrap()
+            .current_dir(root)
+            .args(["check", "app.ts", "--exclude", "**/*.test.ts"])
+            .assert()
+    };
+    check().code(1);
+    fs::write(&types, "export {}; declare global { type Allowed = Error; }").unwrap();
+    check().success();
+    fs::write(&types, "export {}; declare global { type Allowed = string; }").unwrap();
+    check().code(1).stdout(predicate::str::contains("TypeError"));
+}
+
+#[test]
+#[ignore = "requires tsserver installed"]
+fn changing_one_branch_reuses_the_other_and_drops_disconnected_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("left.ts"),
+        "import { run } from './api'; export function left() { run(); }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("right.ts"),
+        "import { safe } from './safe'; export function right() { safe(); }",
+    )
+    .unwrap();
+    fs::write(root.join("safe.ts"), "export function safe() {}").unwrap();
+    fs::write(root.join("api.ts"), "export { run } from './leaf';").unwrap();
+    fs::write(root.join("leaf.ts"), "export function run() {}").unwrap();
+    // Observe actual compiler I/O without constraining the order of graph traversal.
+    fs::write(
+        root.join("observe.cjs"),
+        r"
+        const fs = require('node:fs')
+        const read = fs.readFileSync
+        const path = require('node:path')
+        fs.readFileSync = function(file, ...args) {
+            if (typeof file === 'string' && path.basename(file) === 'safe.ts')
+                fs.writeFileSync(process.env.MARKER, 'read')
+            return read.call(this, file, ...args)
+        }
+        require('node:module').syncBuiltinESMExports()
+    ",
+    )
+    .unwrap();
+    let marker = root.join("read-marker");
+    let check = || {
+        Command::cargo_bin("throw-trace")
+            .unwrap()
+            .current_dir(root)
+            .env("NODE_OPTIONS", "--require=./observe.cjs")
+            .env("MARKER", &marker)
+            .args(["check", "left.ts", "right.ts"])
+            .assert()
+    };
+    check().success();
+    fs::remove_file(&marker).unwrap();
+    fs::write(root.join("leaf.ts"), "export function run() { throw new Error(); }").unwrap();
+    check().code(1).stdout(predicate::str::contains("left"));
+    assert!(!marker.exists(), "unrelated source read by Node");
+    fs::write(root.join("api.ts"), "export { safe as run } from './safe';").unwrap();
+    check().success();
+    let cache_path = root.join(".throw-trace/cache.json");
+    let before = fs::read(&cache_path).unwrap();
+    fs::remove_file(root.join("leaf.ts")).unwrap();
+    check().success();
+    assert_eq!(fs::read(cache_path).unwrap(), before);
+}
+
+#[test]
+#[ignore = "requires tsserver installed"]
+fn excluded_module_edits_stop_before_type_checking_but_global_changes_propagate() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("tsconfig.json"), r#"{"include":["*.ts"]}"#).unwrap();
+    fs::write(
+        root.join("app.ts"),
+        "/** @throws {Allowed} */\nexport function main() { throw new TypeError(); }",
+    )
+    .unwrap();
+    let excluded = root.join("sample.test.ts");
+    fs::write(&excluded, "export const label = 'first';").unwrap();
+    fs::write(
+        root.join("observe.cjs"),
+        r"
+        if (process.argv[1]?.includes('tsserver'))
+            require('node:fs').writeFileSync(process.env.MARKER, 'started')
+    ",
+    )
+    .unwrap();
+    let marker = root.join("server-started");
+    let check = || {
+        Command::cargo_bin("throw-trace")
+            .unwrap()
+            .current_dir(root)
+            .env("NODE_OPTIONS", "--require=./observe.cjs")
+            .env("MARKER", &marker)
+            .args(["check", ".", "--exclude", "**/*.test.ts"])
+            .assert()
+    };
+    check().code(1);
+    fs::remove_file(&marker).unwrap();
+    fs::write(&excluded, "export const label = 'second';").unwrap();
+    check().code(1).stdout(predicate::str::contains("TypeError"));
+    assert!(!marker.exists());
+    fs::write(&excluded, "export {}; declare global { type Allowed = Error; }").unwrap();
+    check().success();
+    assert!(marker.exists());
+}

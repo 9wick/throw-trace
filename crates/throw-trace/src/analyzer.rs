@@ -1,6 +1,6 @@
 use crate::cache::{
     resolution_fingerprint_entries_for_files, workspace_path, CacheStore, CachedExtraction,
-    CachedTypeResolver,
+    CachedRun, CachedTypeResolver, Checked,
 };
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -37,6 +37,7 @@ pub struct Analyzer {
     /// Maps each call to the exact definition position (1-based line and UTF-16 offset).
     resolved_calls: HashMap<(PathBuf, Span), (PathBuf, u32, u32)>,
     cache: CacheStore,
+    run: Option<CachedRun>,
 }
 
 pub struct ThrowContract {
@@ -63,6 +64,7 @@ impl Analyzer {
             analyzed_files: HashSet::new(),
             config,
             resolved_calls: HashMap::new(),
+            run: None,
             cache: CacheStore::load_deferred_workspace_validation(
                 &workspace_root,
                 workspace_fingerprint,
@@ -70,19 +72,95 @@ impl Analyzer {
         }
     }
 
-    pub fn analyze_files(&mut self, files: &[PathBuf]) -> Result<()> {
-        let canonical_files: Vec<PathBuf> =
-            files.iter().map(|file| file.canonicalize().unwrap_or_else(|_| file.clone())).collect();
+    pub fn check(&mut self, files: &[PathBuf]) -> Result<Checked> {
+        let (entries, refreshed) = self.prepare(files)?;
+        if let Some(result) = self.run.as_ref().and_then(|run| run.check.clone()) {
+            if refreshed {
+                self.finish();
+            }
+            return Ok(result);
+        }
+        self.analyze_files(entries)?;
+        let result = Checked {
+            diagnostics: self.generate_diagnostics(),
+            violations: self.generate_lsp_violations(),
+        };
+        if let Some(run) = &mut self.run {
+            run.check = Some(result.clone());
+        }
+        self.finish();
+        Ok(result)
+    }
+
+    pub fn fix(&mut self, files: &[PathBuf]) -> Result<usize> {
+        let (entries, refreshed) = self.prepare(files)?;
+        if self.run.as_ref().is_some_and(|run| run.fix_clean) {
+            if refreshed {
+                self.finish();
+            }
+            return Ok(0);
+        }
+        self.analyze_files(entries)?;
+        let count = crate::fixer::fix_files(&self.generate_throw_contracts())?;
+        if let Some(run) = &mut self.run {
+            run.fix_clean = count == 0;
+        }
+        self.finish();
+        Ok(count)
+    }
+
+    fn finish(&mut self) {
+        if let Some(run) = self.run.take() {
+            if self
+                .analyzed_files
+                .iter()
+                .all(|file| file.is_relative() && run.inputs.files.contains_key(file))
+            {
+                self.cache.store_run(run);
+            }
+        }
+        if let Err(error) = self.cache.save() {
+            eprintln!("warning: cannot save cache: {error}");
+        }
+    }
+
+    fn prepare(&mut self, files: &[PathBuf]) -> Result<(Vec<PathBuf>, bool)> {
+        let canonical_files =
+            files.iter().map(|file| file.canonicalize()).collect::<std::io::Result<Vec<_>>>()?;
         let workspace_root = self.cache.workspace_root().to_path_buf();
+        let entries: Vec<_> = canonical_files
+            .iter()
+            .map(|file| workspace_path(&workspace_root, file).to_owned())
+            .collect();
+        self.entry_files.extend(entries.iter().cloned());
         let scopes = match throw_trace_ts::tsserver::which_tsserver() {
             Ok(server) => {
-                crate::imports::scopes(&canonical_files, &server).unwrap_or_else(|error| {
-                    eprintln!(
-                        "warning: cannot validate imports, reusing only file extraction: {error}"
-                    );
-                    self.cache.clear_semantic_results();
-                    BTreeMap::new()
-                })
+                let mut previous = self.cache.take_run().filter(|saved| {
+                    saved.inputs.server == Path::new(&server)
+                        && self.cache.workspace_fingerprint()
+                            == initial_workspace_fingerprint(&self.config)
+                });
+                if let Some(saved) = &mut previous {
+                    if saved.inputs.retain_valid(&workspace_root) && saved.inputs.entries == entries
+                    {
+                        self.cache.set_import_scopes(saved.scopes.clone());
+                        self.run = previous;
+                        return Ok((entries, false));
+                    }
+                }
+                match crate::imports::scopes(&canonical_files, &server, previous.as_ref()) {
+                    Ok(analysis) => {
+                        self.run = analysis.inputs.map(|inputs| {
+                            CachedRun::refresh(inputs, analysis.graph, &analysis.scopes, previous)
+                        });
+                        analysis.scopes
+                    }
+                    Err(error) => {
+                        eprintln!("warning: cannot validate imports, reusing only file extraction: {error}");
+                        self.cache.clear_semantic_results();
+                        BTreeMap::new()
+                    }
+                }
             }
             Err(_) => BTreeMap::new(),
         };
@@ -94,9 +172,11 @@ impl Analyzer {
         self.cache.set_import_scopes(scopes);
         self.cache.update_workspace_fingerprint(workspace_fingerprint);
 
-        for canonical in canonical_files {
-            let path = workspace_path(&workspace_root, &canonical).to_path_buf();
-            self.entry_files.insert(path.clone());
+        Ok((entries, true))
+    }
+
+    fn analyze_files(&mut self, paths: Vec<PathBuf>) -> Result<()> {
+        for path in paths {
             self.analyze_file(&path)?;
         }
 
@@ -105,7 +185,6 @@ impl Analyzer {
         }
 
         self.build_call_graph();
-        let _ = self.cache.save();
         Ok(())
     }
 
@@ -148,6 +227,7 @@ impl Analyzer {
 
     fn resolve_cross_file_calls(&mut self) {
         let Ok(mut ts_server) = TsServer::new() else {
+            self.run = None;
             return;
         };
 
@@ -175,7 +255,9 @@ impl Analyzer {
                 if self.analyzed_files.len() >= self.config.max_files {
                     break;
                 }
-                let _ = self.analyze_file(&file);
+                if self.analyze_file(&file).is_err() {
+                    self.run = None;
+                }
             }
 
             depth += 1;
@@ -209,6 +291,7 @@ impl Analyzer {
 
         for (file_path, spans) in calls_by_file {
             let Ok(source) = fs::read_to_string(&file_path) else {
+                self.run = None;
                 continue;
             };
             let content_hash = CacheStore::content_hash(&source);
@@ -233,7 +316,11 @@ impl Analyzer {
                     continue;
                 }
 
-                if !opened_files.contains(&file_path) && ts_server.open_file(&file_path).is_ok() {
+                if !opened_files.contains(&file_path) {
+                    if ts_server.open_file(&file_path).is_err() {
+                        self.run = None;
+                        continue;
+                    }
                     opened_files.insert(file_path.clone());
                 }
                 let (line, col) = byte_offset_to_line_col(&source, callee_span.start);
@@ -258,6 +345,8 @@ impl Analyzer {
                             targets.insert(target);
                         }
                     }
+                } else {
+                    self.run = None;
                 }
             }
         }
@@ -320,7 +409,7 @@ impl Analyzer {
         }
     }
 
-    pub fn generate_diagnostics(&mut self) -> Vec<Diagnostic> {
+    fn generate_diagnostics(&mut self) -> Vec<Diagnostic> {
         let function_ids = self.sorted_function_ids();
 
         let all_diagnostics = if let Ok(resolver) = TsServerTypeResolver::new() {
@@ -367,8 +456,13 @@ impl Analyzer {
                 }
             }
 
+            if resolver.inner().failed() {
+                self.run = None;
+                self.cache.clear_semantic_results();
+            }
             diagnostics
         } else {
+            self.run = None;
             eprintln!("warning: tsserver not available, falling back to string comparison");
             let fingerprints = self.dependency_fingerprints(&function_ids, "noop");
             let mut resolver = throw_trace_core::NoOpTypeResolver;
@@ -410,7 +504,6 @@ impl Analyzer {
 
             diagnostics
         };
-        let _ = self.cache.save();
 
         all_diagnostics
             .into_iter()
@@ -418,12 +511,17 @@ impl Analyzer {
             .collect()
     }
 
-    pub fn generate_throw_contracts(&mut self) -> Vec<ThrowContract> {
+    fn generate_throw_contracts(&mut self) -> Vec<ThrowContract> {
         let function_ids = self.sorted_function_ids();
 
         let contracts = if let Ok(mut resolver) = TsServerTypeResolver::new() {
-            self.throw_contracts_with_resolver(&function_ids, &mut resolver)
+            let contracts = self.throw_contracts_with_resolver(&function_ids, &mut resolver);
+            if resolver.failed() {
+                self.run = None;
+            }
+            contracts
         } else {
+            self.run = None;
             eprintln!("warning: tsserver not available, falling back to string comparison");
             let mut resolver = throw_trace_core::NoOpTypeResolver;
             self.throw_contracts_with_resolver(&function_ids, &mut resolver)
@@ -584,19 +682,25 @@ impl Analyzer {
         edges
     }
 
-    pub fn generate_lsp_violations(&mut self) -> Vec<LspViolation> {
+    fn generate_lsp_violations(&mut self) -> Vec<LspViolation> {
         let all_violations = if let Ok(resolver) = TsServerTypeResolver::new() {
             let scope_fingerprint = self.cache.workspace_fingerprint().to_owned();
             let mut resolver =
                 CachedTypeResolver::new(&mut self.cache, resolver, scope_fingerprint);
-            generate_lsp_violations(
+            let violations = generate_lsp_violations(
                 &self.signatures,
                 &self.method_signatures,
                 &self.type_relations,
                 &self.graph,
                 &mut resolver,
-            )
+            );
+            if resolver.inner().failed() {
+                self.run = None;
+                self.cache.clear_semantic_results();
+            }
+            violations
         } else {
+            self.run = None;
             generate_lsp_violations(
                 &self.signatures,
                 &self.method_signatures,
@@ -605,7 +709,6 @@ impl Analyzer {
                 &mut throw_trace_core::NoOpTypeResolver,
             )
         };
-        let _ = self.cache.save();
 
         all_violations
             .into_iter()
